@@ -69,6 +69,11 @@ public class PayrollController : ControllerBase
     private static DateTime TruncateToMinute(DateTime dt) =>
         new DateTime(dt.Year, dt.Month, dt.Day, dt.Hour, dt.Minute, 0, dt.Kind);
 
+
+    private static decimal GetOvertimeMultiplier(string? holidayType, DateTime overtimeDate)
+    {
+        return 1.25m;
+    }
     /// <summary>
     /// Counts expected working days (Mon-Sat for everyone) excluding holidays
     /// in the inclusive PHT window [startUtc, endUtc].
@@ -137,106 +142,173 @@ public class PayrollController : ControllerBase
         });
     }
 
+
     [HttpGet("calculate-params/{employeeId}")]
-    public async Task<IActionResult> CalculatePayrollParams(int employeeId, [FromQuery] string payPeriod = "15th")
+    public async Task<IActionResult> CalculatePayrollParams(
+        int employeeId,
+        [FromQuery] string payPeriod = "15th")
     {
         var employee = await _context.Employees.FindAsync(employeeId);
         if (employee == null) return NotFound("Employee not found.");
 
-        var (startDate, endDate) = GetPayPeriodWindow(DateTime.UtcNow, payPeriod);
+        var (startDate, endDate) =
+            GetPayPeriodWindow(DateTime.UtcNow, payPeriod);
 
-        // Load Holidays within cutoff period
+        // ---------------------------------------------------------
+        // 1. HOLIDAYS
+        // ---------------------------------------------------------
+
         var periodHolidays = await _context.Holidays
             .Where(h => h.HolidayDate >= startDate && h.HolidayDate <= endDate)
             .ToListAsync();
 
-        var holidayDates = periodHolidays.Select(h => h.HolidayDate.Date).ToHashSet();
+        var holidayDates = periodHolidays
+            .Select(h => h.HolidayDate.Date)
+            .ToHashSet();
 
-        // 1. Time Records & Worked Days Calculation (Excluding holidays from regular days)
+        // ---------------------------------------------------------
+        // 2. TIME RECORDS AND WORKED DAYS
+        // ---------------------------------------------------------
+
         var timeRecords = await _context.TimeRecords
-            .Where(t => t.EmployeeId == employeeId && t.DateCreated >= startDate && t.DateCreated <= endDate)
+            .Where(t =>
+                t.EmployeeId == employeeId &&
+                t.DateCreated >= startDate &&
+                t.DateCreated <= endDate)
             .OrderBy(t => t.DateCreated)
             .ToListAsync();
 
-        // Group by PHT date (DateCreated is stored UTC) so a log at 07:00 PHT is grouped under the correct day
-        var groupedLogs = timeRecords.GroupBy(t => t.DateCreated.AddHours(8).Date);
+        // Group records by Philippine date.
+        var groupedLogs = timeRecords
+            .GroupBy(t => t.DateCreated.AddHours(8).Date)
+            .ToList();
 
-        // Rule: (Daily Rate + Daily Allowance) x No. of Days [don't include holidays or Sundays]
-        int daysWorked = groupedLogs.Count(g => !holidayDates.Contains(g.Key) && g.Key.DayOfWeek != DayOfWeek.Sunday);
+        // Regular days only: exclude holidays and Sundays.
+        int daysWorked = groupedLogs.Count(g =>
+            !holidayDates.Contains(g.Key) &&
+            g.Key.DayOfWeek != DayOfWeek.Sunday);
 
-        decimal lateHoursTotal = 0;
-        decimal undertimeHoursTotal = 0;
-        decimal regularHolidayHoursTotal = 0;
-        decimal specialNonWorkingHoursTotal = 0;
+        decimal sundayHoursTotal = 0m;
+        decimal lateHoursTotal = 0m;
+        decimal undertimeHoursTotal = 0m;
+        decimal regularHolidayHoursTotal = 0m;
+        decimal specialNonWorkingHoursTotal = 0m;
+
+        decimal regularHolidaySundayHoursTotal = 0m;
+        decimal specialHolidaySundayHoursTotal = 0m;
+
+        var regularHolidayDatesWithAttendance = new HashSet<DateTime>();
 
         foreach (var group in groupedLogs)
         {
-            var dayDate = group.Key;
-            var holiday = periodHolidays.FirstOrDefault(h => h.HolidayDate.Date == dayDate);
+            DateTime dayDate = group.Key;
 
-            // Get all IN and OUT logs for this day, ordered chronologically
-            var dayLogs = group.OrderBy(t => t.DateCreated).ToList();
+            var holiday = periodHolidays.FirstOrDefault(h =>
+                h.HolidayDate.Date == dayDate);
 
-            var firstIn = dayLogs.FirstOrDefault(t => t.Type != null &&
-                (t.Type.Equals("IN", StringComparison.OrdinalIgnoreCase) || t.Type.Equals("Time IN", StringComparison.OrdinalIgnoreCase)));
+            var dayLogs = group
+                .OrderBy(t => t.DateCreated)
+                .ToList();
 
-            var lastOut = dayLogs.LastOrDefault(t => t.Type != null &&
-                (t.Type.Equals("OUT", StringComparison.OrdinalIgnoreCase) || t.Type.Equals("Time OUT", StringComparison.OrdinalIgnoreCase)));
+            var firstIn = dayLogs.FirstOrDefault(t =>
+                t.Type != null &&
+                (t.Type.Equals("IN", StringComparison.OrdinalIgnoreCase) ||
+                 t.Type.Equals("Time IN", StringComparison.OrdinalIgnoreCase)));
 
-            var timeInUtc = firstIn?.DateCreated;
-            var timeOutUtc = lastOut?.DateCreated;
+            var lastOut = dayLogs.LastOrDefault(t =>
+                t.Type != null &&
+                (t.Type.Equals("OUT", StringComparison.OrdinalIgnoreCase) ||
+                 t.Type.Equals("Time OUT", StringComparison.OrdinalIgnoreCase)));
 
-            if (timeInUtc.HasValue && timeOutUtc.HasValue && holiday != null)
+            DateTime? timeInUtc = firstIn?.DateCreated;
+            DateTime? timeOutUtc = lastOut?.DateCreated;
+
+            // -----------------------------------------------------
+            // 2A. COMPLETE ATTENDANCE: SUNDAY AND HOLIDAY HOURS
+            // -----------------------------------------------------
+
+            if (timeInUtc.HasValue &&
+                timeOutUtc.HasValue &&
+                timeOutUtc.Value > timeInUtc.Value)
             {
-                decimal hoursOnSite = (decimal)(timeOutUtc.Value - timeInUtc.Value).TotalHours;
+                decimal hoursOnSite =
+                    (decimal)(timeOutUtc.Value - timeInUtc.Value).TotalHours;
 
-                // Unpaid 1-hour break inside the 9h on-site window -> paid hours = on-site - 1h, clamped to [0, 8]
-                decimal cappedHolidayHours = Math.Min(Math.Max(hoursOnSite - 1.0m, 0m), 8.0m);
+                decimal qualifyingHours =
+                    Math.Min(Math.Max(hoursOnSite - 1.0m, 0m), 8.0m);
 
-                if (holiday.HolidayType == "Regular Holiday")
+                bool isSunday = dayDate.DayOfWeek == DayOfWeek.Sunday;
+
+                if (holiday?.HolidayType == "Regular Holiday")
                 {
-                    regularHolidayHoursTotal += cappedHolidayHours;
+                    regularHolidayHoursTotal += qualifyingHours;
+                    regularHolidayDatesWithAttendance.Add(dayDate);
+
+                    if (isSunday)
+                    {
+                        regularHolidaySundayHoursTotal += qualifyingHours;
+                    }
                 }
-                else if (holiday.HolidayType == "Special Non-Working Holiday")
+                else if (holiday?.HolidayType == "Special Non-Working Holiday")
                 {
-                    specialNonWorkingHoursTotal += cappedHolidayHours;
+                    specialNonWorkingHoursTotal += qualifyingHours;
+
+                    if (isSunday)
+                    {
+                        specialHolidaySundayHoursTotal += qualifyingHours;
+                    }
+                }
+                else if (isSunday)
+                {
+                    sundayHoursTotal += qualifyingHours;
                 }
             }
 
-            // Strict Day-by-Day Evaluation for Regular Non-Holiday Days
-            // We only require timeInUtc to process the day. If timeOutUtc is missing, we still evaluate the shift.
+            // -----------------------------------------------------
+            // 2B. LATE AND UNDERTIME
+            // -----------------------------------------------------
+
+            // Preserve existing rule: only regular non-holiday days
+            // are evaluated for late and undertime.
+
             if (holiday == null && timeInUtc.HasValue)
             {
-                // Convert to Philippine Standard Time (+8) for shift comparisons
-                DateTime timeInLocal = TruncateToMinute(timeInUtc.Value.ToUniversalTime().AddHours(8));
-                DateTime? timeOutLocal = timeOutUtc.HasValue ? TruncateToMinute(timeOutUtc.Value.ToUniversalTime().AddHours(8)) : null;
+                DateTime timeInLocal =
+                    TruncateToMinute(timeInUtc.Value.ToUniversalTime().AddHours(8));
+
+                DateTime? timeOutLocal = timeOutUtc.HasValue
+                    ? TruncateToMinute(timeOutUtc.Value.ToUniversalTime().AddHours(8))
+                    : null;
 
                 if (employee.OfficeType == "Admin")
                 {
-                    // Fixed 9:00 AM - 6:00 PM with grace period allowing up to 9:05:59 AM
                     DateTime expectedIn = timeInLocal.Date.AddHours(9);
                     DateTime graceLimit = expectedIn.AddMinutes(5).AddSeconds(59);
                     DateTime standardShiftEnd = timeInLocal.Date.AddHours(18);
 
-                    // 1. Independent Late Calculation
+                    // Late
                     if (timeInLocal > graceLimit)
                     {
-                        double lateMinutes = Math.Round((timeInLocal - expectedIn).TotalMinutes);
+                        double lateMinutes =
+                            Math.Round((timeInLocal - expectedIn).TotalMinutes);
+
                         lateHoursTotal += (decimal)(lateMinutes / 60.0);
                     }
 
-                    // 2. Independent Undertime Calculation (Only if there is a Time OUT)
-                    if (timeOutLocal.HasValue && timeOutLocal.Value < standardShiftEnd)
+                    // Undertime
+                    if (timeOutLocal.HasValue &&
+                        timeOutLocal.Value < standardShiftEnd)
                     {
-                        double undertimeMinutes = Math.Round((standardShiftEnd - timeOutLocal.Value).TotalMinutes);
+                        double undertimeMinutes =
+                            Math.Round((standardShiftEnd - timeOutLocal.Value).TotalMinutes);
+
                         undertimeHoursTotal += (decimal)(undertimeMinutes / 60.0);
                     }
                 }
                 else if (employee.OfficeType == "Production")
                 {
-                    // Flexible window: 8:00 AM – 10:00 AM. Late only once the clock hits 10:01:00.
-                    DateTime latestFlexIn = timeInLocal.Date.AddHours(10);        // 10:00:00
-                    DateTime lateThreshold = latestFlexIn.AddMinutes(1);          // 10:01:00
+                    DateTime latestFlexIn = timeInLocal.Date.AddHours(10);
+                    DateTime lateThreshold = latestFlexIn.AddMinutes(1);
 
                     bool isLate = timeInLocal >= lateThreshold;
 
@@ -244,73 +316,198 @@ public class PayrollController : ControllerBase
 
                     if (isLate)
                     {
-                        // Late → cap expected out at 7:00 PM so they aren't double-penalized
-                        expectedShiftEnd = timeInLocal.Date.AddHours(19);         // 19:00
+                        expectedShiftEnd = timeInLocal.Date.AddHours(19);
 
-                        double lateMins = Math.Round((timeInLocal - latestFlexIn).TotalMinutes);
+                        double lateMins =
+                            Math.Round((timeInLocal - latestFlexIn).TotalMinutes);
+
                         lateHoursTotal += (decimal)(lateMins / 60.0);
                     }
                     else
                     {
-                        // On time (or early) → flexible: expected out = time in + 9 hours
-                        // (8 paid hours + 1 hour break). Early in = early out, no penalty.
                         expectedShiftEnd = timeInLocal.AddHours(9);
                     }
 
-                    if (timeOutLocal.HasValue && timeOutLocal.Value < expectedShiftEnd)
+                    if (timeOutLocal.HasValue &&
+                        timeOutLocal.Value < expectedShiftEnd)
                     {
-                        double underMins = Math.Round((expectedShiftEnd - timeOutLocal.Value).TotalMinutes);
+                        double underMins =
+                            Math.Round((expectedShiftEnd - timeOutLocal.Value).TotalMinutes);
+
                         undertimeHoursTotal += (decimal)(underMins / 60.0);
                     }
                 }
             }
         }
 
-        // 2. Approved Overtime Hours (Strictly from filed & approved overtime records)
+        // ---------------------------------------------------------
+        // 3. HOLIDAY PAY CALCULATIONS
+        // ---------------------------------------------------------
+
+        decimal actualDailyRate =
+            employee.DailySalary + employee.DailyAllowance;
+
+        // Cap at today so future holidays are not paid prematurely.
+        DateTime nowUtc = DateTime.UtcNow;
+
+        DateTime actualEndUtc = endDate > nowUtc
+            ? nowUtc
+            : endDate;
+
+        DateTime actualEndPht = actualEndUtc.AddHours(8).Date;
+
+        // Count distinct unworked regular holiday dates.
+        int unworkedRegularHolidayDays = periodHolidays
+            .Where(h =>
+                h.HolidayType == "Regular Holiday" &&
+                h.HolidayDate.Date <= actualEndPht)
+            .Select(h => h.HolidayDate.Date)
+            .Distinct()
+            .Count(date => !regularHolidayDatesWithAttendance.Contains(date));
+
+        // Regular holiday:
+        // Ordinary day worked = 200%
+        // Sunday worked = 260%
+        // No complete attendance = 100%
+        decimal regularHolidayPay =
+            ((regularHolidayHoursTotal - regularHolidaySundayHoursTotal) / 8.0m)
+                * actualDailyRate * 2.00m
+            +
+            (regularHolidaySundayHoursTotal / 8.0m)
+                * actualDailyRate * 2.60m
+            +
+            (unworkedRegularHolidayDays * actualDailyRate);
+
+        // Special non-working holiday:
+        // Ordinary day worked = 130%
+        // Sunday worked = 169%
+        decimal specialHolidayPay =
+            ((specialNonWorkingHoursTotal - specialHolidaySundayHoursTotal) / 8.0m)
+                * actualDailyRate * 1.30m
+            +
+            (specialHolidaySundayHoursTotal / 8.0m)
+                * actualDailyRate * 1.69m;
+
+        // Ordinary Sunday only.
+        // Sunday holidays are already included in holiday pay.
+        decimal sundayPay =
+            (sundayHoursTotal / 8.0m) *
+            actualDailyRate *
+            1.30m;
+
+        regularHolidayPay = Math.Round(regularHolidayPay, 2);
+        specialHolidayPay = Math.Round(specialHolidayPay, 2);
+        sundayPay = Math.Round(sundayPay, 2);
+
+        // ---------------------------------------------------------
+        // 4. APPROVED OVERTIME
+        // ---------------------------------------------------------
+
         var overtimes = await _context.Overtimes
-            .Where(o => o.EmployeeId == employeeId && o.Status == "Approved" && o.OvertimeDate >= startDate && o.OvertimeDate <= endDate)
+            .Where(o =>
+                o.EmployeeId == employeeId &&
+                o.Status == "Approved" &&
+                o.OvertimeDate >= startDate &&
+                o.OvertimeDate <= endDate)
             .ToListAsync();
+
         decimal overtimeHours = overtimes.Sum(o => o.OvertimeHours);
 
-        // 3. Approved Leave Hours
+        decimal hourlyRate = actualDailyRate / 8.0m;
+
+        decimal overtimePay = 0m;
+
+        foreach (var overtime in overtimes)
+        {
+            // Approved OT remains flat 125%.
+            overtimePay +=
+                overtime.OvertimeHours *
+                hourlyRate *
+                1.25m;
+        }
+
+        overtimePay = Math.Round(overtimePay, 2);
+
+        // ---------------------------------------------------------
+        // 5. APPROVED LEAVE
+        // ---------------------------------------------------------
+
         var leaves = await _context.Leaves
-            .Where(l => l.EmployeeId == employeeId && l.Status == "Approved" && l.LeaveDate >= startDate && l.LeaveDate <= endDate)
+            .Where(l =>
+                l.EmployeeId == employeeId &&
+                l.Status == "Approved" &&
+                l.LeaveDate >= startDate &&
+                l.LeaveDate <= endDate)
             .ToListAsync();
+
         decimal approvedLeaveHours = leaves.Sum(l => l.LeaveHours);
         decimal approvedLeaveDays = approvedLeaveHours / 8.0m;
 
-        // 3b. Absent Days = expected work days - days worked - approved leave days
-        // Cap the expected work days at Today's date so future days don't count as absences yet.
-        DateTime actualEndDate = endDate > DateTime.UtcNow ? DateTime.UtcNow : endDate;
-        int expectedWorkDays = CountExpectedWorkDays(startDate, actualEndDate, holidayDates);
-        int absentDays = Math.Max(0, expectedWorkDays - daysWorked - (int)Math.Round(approvedLeaveDays));
+        // ---------------------------------------------------------
+        // 6. ABSENT DAYS
+        // ---------------------------------------------------------
 
-        // 4. Active Cash Advances
+        int expectedWorkDays =
+            CountExpectedWorkDays(startDate, actualEndUtc, holidayDates);
+
+        int absentDays = Math.Max(
+            0,
+            expectedWorkDays -
+            daysWorked -
+            (int)Math.Round(approvedLeaveDays)
+        );
+
+        // ---------------------------------------------------------
+        // 7. CASH ADVANCES
+        // ---------------------------------------------------------
+
         var cashAdvances = await _context.CashAdvances
-            .Where(c => c.EmployeeId == employeeId && c.Status == "Active")
+            .Where(c =>
+                c.EmployeeId == employeeId &&
+                c.Status == "Active")
             .ToListAsync();
 
-        // Use the remaining balance (falling back to the original amount for untouched records)
-        // so the preview matches what ComputePayroll will actually deduct.
         decimal totalRemainingCashAdvance = cashAdvances.Sum(c =>
-            c.RemainingBalance > 0 ? c.RemainingBalance : c.CashAdvanceAmount);
+            c.RemainingBalance > 0
+                ? c.RemainingBalance
+                : c.CashAdvanceAmount);
 
-        decimal cashAdvanceDeduction = totalRemainingCashAdvance
-            / (employee.DeductionType == "Per Pay Period" ? 2.0m : 1.0m);
+        decimal cashAdvanceDeduction =
+            totalRemainingCashAdvance /
+            (employee.DeductionType == "Per Pay Period" ? 2.0m : 1.0m);
+
+        // ---------------------------------------------------------
+        // 8. RESPONSE
+        // ---------------------------------------------------------
 
         return Ok(new
         {
             daysWorked,
+
             overtimeHours = Math.Round(overtimeHours, 2),
+            overtime = Math.Round(overtimePay, 2),
+
+            sundayHours = Math.Round(sundayHoursTotal, 2),
+            sundayPay,
+
+            regularHolidayHours = Math.Round(regularHolidayHoursTotal, 2),
+            regularHolidayPay,
+
+            specialNonWorkingHours = Math.Round(specialNonWorkingHoursTotal, 2),
+            specialHolidayPay,
+
+            unworkedRegularHolidayDays,
+
             approvedLeaveHours,
             cashAdvanceDeduction,
-            regularHolidayHours = Math.Round(regularHolidayHoursTotal, 2),
-            specialNonWorkingHours = Math.Round(specialNonWorkingHoursTotal, 2),
+
             lateHours = Math.Round(lateHoursTotal, 2),
             undertimeHours = Math.Round(undertimeHoursTotal, 2),
+
             absentDays
         });
     }
+
 
     [HttpGet("debug-undertime/{employeeId}")]
     public async Task<IActionResult> DebugUndertime(int employeeId, [FromQuery] string payPeriod = "15th")
@@ -456,18 +653,22 @@ public class PayrollController : ControllerBase
     }
 
     [HttpGet("compute/{employeeId}")]
-    public async Task<IActionResult> ComputePayroll(int employeeId, [FromQuery] CalculatePayrollParams queryParams)
+    public async Task<IActionResult> ComputePayroll(
+    int employeeId,
+    [FromQuery] CalculatePayrollParams queryParams)
     {
         var employee = await _context.Employees.FindAsync(employeeId);
         if (employee == null) return NotFound("Employee not found.");
 
-        string periodName = queryParams.PayPeriod == "15th" ? "15th Pay Period" : "End of Month Pay Period";
+        string periodName = queryParams.PayPeriod == "15th"
+            ? "15th Pay Period"
+            : "End of Month Pay Period";
+
         DateTime now = DateTime.UtcNow;
 
-        // Resolve the actual pay-period window so PayPeriodEnd reflects the period, not "today".
-        var (_, periodEndUtc) = GetPayPeriodWindow(now, queryParams.PayPeriod);
+        var (periodStartUtc, periodEndUtc) =
+            GetPayPeriodWindow(now, queryParams.PayPeriod);
 
-        // Strict Rule: Block creation if a pay slip already exists for this employee, period, and window.
         bool exists = await _context.PaySlips.AnyAsync(p =>
             p.EmployeeId == employeeId &&
             p.PayPeriod == periodName &&
@@ -475,109 +676,282 @@ public class PayrollController : ControllerBase
 
         if (exists)
         {
-            return BadRequest($"A {periodName} pay slip already exists for this period. Delete it from History first to recalculate.");
+            return BadRequest(
+                $"A {periodName} pay slip already exists for this period. Delete it from History first to recalculate.");
         }
 
-        // 1. Spreadsheet-Aligned Rates & Earnings Formulas (D5 equivalent is Actual Daily Rate)
+        // ---------------------------------------------------------
+        // 1. RATES
+        // ---------------------------------------------------------
+
         decimal dailyAllowance = employee.DailyAllowance;
-        decimal actualDailyRate = employee.DailySalary + dailyAllowance; // D5 in spreadsheet
-        decimal hourlyRate = actualDailyRate / 8.0m; // D5 / 8
+        decimal actualDailyRate = employee.DailySalary + dailyAllowance;
+        decimal hourlyRate = actualDailyRate / 8.0m;
 
-        // Basic Pay: (Total Hours / 8) * D5  [where Total Hours = DaysWorked * 8]
-        decimal totalBasicHours = queryParams.DaysWorked * 8.0m;
-        decimal basicPay = (totalBasicHours / 8.0m) * actualDailyRate;
+        // Basic pay excludes Sundays and holidays.
+        decimal basicPay = queryParams.DaysWorked * actualDailyRate;
 
-        // Special Holiday: (Hours / 8) * D5 * 1.3 (matches =(C7/8)*D5*1.3)
-        decimal specialHolidayPay = (queryParams.SpecialNonWorkingHours / 8.0m) * actualDailyRate * 1.3m;
+        // ---------------------------------------------------------
+        // 2. LOAD HOLIDAYS AND ATTENDANCE
+        // ---------------------------------------------------------
 
-        // Regular Holiday: 200% multiplier -> (Hours / 8) * D5 * 2.0
-        decimal regularHolidayPay = (queryParams.RegularHolidayHours / 8.0m) * actualDailyRate * 2.0m;
+        var periodHolidays = await _context.Holidays
+            .Where(h =>
+                h.HolidayDate >= periodStartUtc &&
+                h.HolidayDate <= periodEndUtc)
+            .ToListAsync();
 
-        // Overtime Pay: 125% multiplier -> (Hours / 8) * D5 * 1.25
-        decimal overtimePay = (queryParams.OvertimeHours / 8.0m) * actualDailyRate * 1.25m;
+        var timeRecords = await _context.TimeRecords
+            .Where(t =>
+                t.EmployeeId == employeeId &&
+                t.DateCreated >= periodStartUtc &&
+                t.DateCreated <= periodEndUtc)
+            .OrderBy(t => t.DateCreated)
+            .ToListAsync();
 
-        // Leave Pay: (Hours / 8) * D5
-        decimal leavePay = (queryParams.ApprovedLeaveHours / 8.0m) * actualDailyRate;
+        var groupedLogs = timeRecords
+            .GroupBy(t => t.DateCreated.AddHours(8).Date);
 
-        decimal grossEarnings = basicPay + overtimePay + regularHolidayPay + specialHolidayPay + leavePay;
+        decimal sundayHoursTotal = 0m;
+        decimal regularHolidayPay = 0m;
+        decimal specialHolidayPay = 0m;
 
-        // Deductions
-        decimal lateDeduction = (queryParams.LateHours / 8.0m) * actualDailyRate;
-        decimal undertimeDeduction = (queryParams.UndertimeHours / 8.0m) * actualDailyRate;
-        decimal absentDeduction = 0;
+        var regularHolidayDatesWithAttendance = new HashSet<DateTime>();
 
-        // 2. Statutory Government Contributions (Fixed per spreadsheet values)
-        decimal sssDeduction = 0;
-        decimal philHealthDeduction = 0;
-        decimal pagIbigDeduction = 0;
+        // Only pay unworked regular holidays that have already occurred.
+        DateTime actualEndUtc = now < periodEndUtc ? now : periodEndUtc;
+        DateTime actualEndPht = actualEndUtc.AddHours(8).Date;
+
+        // ---------------------------------------------------------
+        // 3. CALCULATE WORKED SUNDAY AND HOLIDAY PAY
+        // ---------------------------------------------------------
+
+        foreach (var group in groupedLogs)
+        {
+            DateTime dayDate = group.Key;
+
+            var holiday = periodHolidays.FirstOrDefault(h =>
+                h.HolidayDate.Date == dayDate);
+
+            var dayLogs = group
+                .OrderBy(t => t.DateCreated)
+                .ToList();
+
+            var firstIn = dayLogs.FirstOrDefault(t =>
+                t.Type != null &&
+                (t.Type.Equals("IN", StringComparison.OrdinalIgnoreCase) ||
+                 t.Type.Equals("Time IN", StringComparison.OrdinalIgnoreCase)));
+
+            var lastOut = dayLogs.LastOrDefault(t =>
+                t.Type != null &&
+                (t.Type.Equals("OUT", StringComparison.OrdinalIgnoreCase) ||
+                 t.Type.Equals("Time OUT", StringComparison.OrdinalIgnoreCase)));
+
+            DateTime? timeInUtc = firstIn?.DateCreated;
+            DateTime? timeOutUtc = lastOut?.DateCreated;
+
+            // Both IN and OUT are required for Sunday/holiday work pay.
+            if (!timeInUtc.HasValue || !timeOutUtc.HasValue)
+                continue;
+
+            decimal hoursOnSite =
+                (decimal)(timeOutUtc.Value - timeInUtc.Value).TotalHours;
+
+            decimal qualifyingHours =
+                Math.Min(Math.Max(hoursOnSite - 1.0m, 0m), 8.0m);
+
+            if (qualifyingHours <= 0)
+                continue;
+
+            bool isSunday = dayDate.DayOfWeek == DayOfWeek.Sunday;
+
+            if (holiday?.HolidayType == "Regular Holiday")
+            {
+                regularHolidayDatesWithAttendance.Add(dayDate);
+
+                decimal multiplier = isSunday ? 2.60m : 2.00m;
+
+                regularHolidayPay +=
+                    (qualifyingHours / 8.0m) *
+                    actualDailyRate *
+                    multiplier;
+            }
+            else if (holiday?.HolidayType == "Special Non-Working Holiday")
+            {
+                decimal multiplier = isSunday ? 1.69m : 1.30m;
+
+                specialHolidayPay +=
+                    (qualifyingHours / 8.0m) *
+                    actualDailyRate *
+                    multiplier;
+            }
+            else if (isSunday)
+            {
+                // Ordinary Sunday only.
+                // Sunday holidays are already included in their holiday pay.
+                sundayHoursTotal += qualifyingHours;
+            }
+        }
+
+        // ---------------------------------------------------------
+        // 4. UNWORKED REGULAR HOLIDAY PAY
+        // ---------------------------------------------------------
+
+        int unworkedRegularHolidayDays = periodHolidays.Count(h =>
+            h.HolidayType == "Regular Holiday" &&
+            h.HolidayDate.Date <= actualEndPht &&
+            !regularHolidayDatesWithAttendance.Contains(h.HolidayDate.Date));
+
+        // Unworked regular holidays receive 100% only.
+        // Worked regular holidays already receive their 200% / 260% rate.
+        regularHolidayPay +=
+            unworkedRegularHolidayDays * actualDailyRate;
+
+        // ---------------------------------------------------------
+        // 5. SUNDAY PAY
+        // ---------------------------------------------------------
+
+        decimal sundayPay =
+            (sundayHoursTotal / 8.0m) *
+            actualDailyRate *
+            1.30m;
+
+        // ---------------------------------------------------------
+        // 6. APPROVED OVERTIME - FLAT 125%
+        // ---------------------------------------------------------
+
+        var approvedOvertimes = await _context.Overtimes
+            .Where(o =>
+                o.EmployeeId == employeeId &&
+                o.Status == "Approved" &&
+                o.OvertimeDate >= periodStartUtc &&
+                o.OvertimeDate <= periodEndUtc)
+            .ToListAsync();
+
+        decimal overtimePay = 0m;
+
+        foreach (var overtime in approvedOvertimes)
+        {
+            overtimePay +=
+                overtime.OvertimeHours *
+                hourlyRate *
+                1.25m;
+        }
+
+        overtimePay = Math.Round(overtimePay, 2);
+
+        // ---------------------------------------------------------
+        // 7. APPROVED LEAVE
+        // ---------------------------------------------------------
+
+        decimal leavePay =
+            (queryParams.ApprovedLeaveHours / 8.0m) *
+            actualDailyRate;
+
+        // ---------------------------------------------------------
+        // 8. GROSS EARNINGS
+        // ---------------------------------------------------------
+
+        regularHolidayPay = Math.Round(regularHolidayPay, 2);
+        specialHolidayPay = Math.Round(specialHolidayPay, 2);
+        sundayPay = Math.Round(sundayPay, 2);
+
+        decimal grossEarnings =
+            basicPay +
+            overtimePay +
+            regularHolidayPay +
+            specialHolidayPay +
+            sundayPay +
+            leavePay;
+
+        // ---------------------------------------------------------
+        // 9. DEDUCTIONS
+        // ---------------------------------------------------------
+
+        decimal lateDeduction =
+            (queryParams.LateHours / 8.0m) * actualDailyRate;
+
+        decimal undertimeDeduction =
+            (queryParams.UndertimeHours / 8.0m) * actualDailyRate;
+
+        decimal absentDeduction = 0m;
+
+        // ---------------------------------------------------------
+        // 10. GOVERNMENT CONTRIBUTIONS
+        // ---------------------------------------------------------
+
+        decimal sssDeduction = 0m;
+        decimal philHealthDeduction = 0m;
+        decimal pagIbigDeduction = 0m;
 
         if (employee.HasGovernmentDeductions)
         {
-            // Spreadsheet full monthly baselines
             decimal monthlySss = 720.0m;
             decimal monthlyPhilHealth = 360.0m;
             decimal monthlyPagIbig = 100.0m;
 
             if (employee.DeductionType == "Per Pay Period")
             {
-                // Split across two cutoffs (15th and End of Month)
                 sssDeduction = monthlySss / 2.0m;
                 philHealthDeduction = monthlyPhilHealth / 2.0m;
                 pagIbigDeduction = monthlyPagIbig / 2.0m;
             }
             else if (employee.DeductionType == "Every 15th Pay Period")
             {
-                // Full monthly deduction ONLY if current computation is for the 15th pay period
                 if (queryParams.PayPeriod == "15th")
                 {
                     sssDeduction = monthlySss;
                     philHealthDeduction = monthlyPhilHealth;
                     pagIbigDeduction = monthlyPagIbig;
                 }
-                else
-                {
-                    // Zero out for End of Month pay period
-                    sssDeduction = 0;
-                    philHealthDeduction = 0;
-                    pagIbigDeduction = 0;
-                }
             }
-            else // Default / Monthly
+            else
             {
-                // Full monthly deduction applied at the end of the month cutoff (or default behavior)
                 if (queryParams.PayPeriod != "15th")
                 {
                     sssDeduction = monthlySss;
                     philHealthDeduction = monthlyPhilHealth;
                     pagIbigDeduction = monthlyPagIbig;
                 }
-                else
-                {
-                    sssDeduction = 0;
-                    philHealthDeduction = 0;
-                    pagIbigDeduction = 0;
-                }
             }
         }
 
-        decimal totalGovtContributions = sssDeduction + philHealthDeduction + pagIbigDeduction;
+        decimal totalGovtContributions =
+            sssDeduction +
+            philHealthDeduction +
+            pagIbigDeduction;
 
-        decimal totalDeductions = lateDeduction + undertimeDeduction + absentDeduction + queryParams.CashAdvanceDeduction + totalGovtContributions;
+        decimal totalDeductions =
+            lateDeduction +
+            undertimeDeduction +
+            absentDeduction +
+            queryParams.CashAdvanceDeduction +
+            totalGovtContributions;
+
         decimal netReceivable = grossEarnings - totalDeductions;
+
+        // ---------------------------------------------------------
+        // 11. SAVE PAYSLIP
+        // ---------------------------------------------------------
 
         var paySlip = new PaySlip
         {
             EmployeeId = employeeId,
             PayPeriod = periodName,
             PayPeriodEnd = periodEndUtc,
+
             DailySalary = employee.DailySalary,
             DailyAllowance = dailyAllowance,
+
             BasicPay = Math.Round(basicPay, 2),
             OvertimePay = Math.Round(overtimePay, 2),
+            SundayPay = Math.Round(sundayPay, 2),
             RegularHolidayPay = Math.Round(regularHolidayPay, 2),
             SpecialHolidayPay = Math.Round(specialHolidayPay, 2),
             LeavePay = Math.Round(leavePay, 2),
+
             GrossEarnings = Math.Round(grossEarnings, 2),
+
             LateDeduction = Math.Round(lateDeduction, 2),
             UndertimeDeduction = Math.Round(undertimeDeduction, 2),
             AbsentDeduction = Math.Round(absentDeduction, 2),
@@ -590,29 +964,44 @@ public class PayrollController : ControllerBase
 
             TotalDeductions = Math.Round(totalDeductions, 2),
             NetReceivable = Math.Round(netReceivable, 2),
+
             DateCreated = now
         };
 
         _context.PaySlips.Add(paySlip);
 
-        // Handle Cash Advance Balance Reductions
+        // ---------------------------------------------------------
+        // 12. CASH ADVANCE BALANCE REDUCTIONS
+        // ---------------------------------------------------------
+
         if (queryParams.CashAdvanceDeduction > 0)
         {
             var activeAdvances = await _context.CashAdvances
-                .Where(c => c.EmployeeId == employeeId && c.Status == "Active")
+                .Where(c =>
+                    c.EmployeeId == employeeId &&
+                    c.Status == "Active")
                 .OrderBy(c => c.Date)
                 .ToListAsync();
 
-            decimal remainingDeductionToApply = queryParams.CashAdvanceDeduction;
+            decimal remainingDeductionToApply =
+                queryParams.CashAdvanceDeduction;
 
             foreach (var advance in activeAdvances)
             {
-                if (remainingDeductionToApply <= 0) break;
+                if (remainingDeductionToApply <= 0)
+                    break;
 
-                decimal currentBalance = advance.RemainingBalance > 0 ? advance.RemainingBalance : advance.CashAdvanceAmount;
-                decimal deductionForThisRecord = Math.Min(remainingDeductionToApply, currentBalance);
+                decimal currentBalance =
+                    advance.RemainingBalance > 0
+                        ? advance.RemainingBalance
+                        : advance.CashAdvanceAmount;
 
-                advance.RemainingBalance = currentBalance - deductionForThisRecord;
+                decimal deductionForThisRecord =
+                    Math.Min(remainingDeductionToApply, currentBalance);
+
+                advance.RemainingBalance =
+                    currentBalance - deductionForThisRecord;
+
                 remainingDeductionToApply -= deductionForThisRecord;
 
                 if (advance.RemainingBalance <= 0)
@@ -623,7 +1012,10 @@ public class PayrollController : ControllerBase
             }
         }
 
-        // --- DISPATCH NOTIFICATION TO EMPLOYEE ---
+        // ---------------------------------------------------------
+        // 13. NOTIFICATION
+        // ---------------------------------------------------------
+
         _context.Notifications.Add(new Notification
         {
             EmployeeId = employeeId,
@@ -634,18 +1026,27 @@ public class PayrollController : ControllerBase
 
         await _context.SaveChangesAsync();
 
+        // ---------------------------------------------------------
+        // 14. RESPONSE
+        // ---------------------------------------------------------
+
         return Ok(new
         {
             id = paySlip.Id,
             employeeName = $"{employee.LastName}, {employee.FirstName}",
+
             dailySalary = employee.DailySalary,
             dailyAllowance = dailyAllowance,
+
             basicPay = Math.Round(basicPay, 2),
             overtimePay = Math.Round(overtimePay, 2),
+            sundayPay = Math.Round(sundayPay, 2),
             regularHolidayPay = Math.Round(regularHolidayPay, 2),
             specialHolidayPay = Math.Round(specialHolidayPay, 2),
             leavePay = Math.Round(leavePay, 2),
+
             grossEarnings = Math.Round(grossEarnings, 2),
+
             lateDeduction = Math.Round(lateDeduction, 2),
             undertimeDeduction = Math.Round(undertimeDeduction, 2),
             absentDeduction = Math.Round(absentDeduction, 2),
@@ -685,6 +1086,7 @@ public class PayrollController : ControllerBase
                 DailyAllowance = p.DailyAllowance > 0 ? p.DailyAllowance : (p.Employee != null ? p.Employee.DailyAllowance : 0),
                 p.BasicPay,
                 p.OvertimePay,
+                p.SundayPay,
                 p.RegularHolidayPay,
                 p.SpecialHolidayPay,
                 p.LeavePay,
@@ -884,19 +1286,20 @@ public class PayrollController : ControllerBase
 
         var earnings = new (string, string)[]
         {
-        ("Basic Pay",        Money(payrollRecord.BasicPay)),
-        ("Overtime Pay",     Money(payrollRecord.OvertimePay)),
-        ("Regular Holiday",  Money(payrollRecord.RegularHolidayPay)),
-        ("Special Holiday",  Money(payrollRecord.SpecialHolidayPay)),
-        ("Approved Leave",   Money(payrollRecord.LeavePay)),
+            ("Basic Pay",        Money(payrollRecord.BasicPay)),
+            ("Overtime Pay",     Money(payrollRecord.OvertimePay)),
+            ("Sunday Pay",       Money(payrollRecord.SundayPay)),
+            ("Regular Holiday",  Money(payrollRecord.RegularHolidayPay)),
+            ("Special Holiday",  Money(payrollRecord.SpecialHolidayPay)),
+            ("Approved Leave",   Money(payrollRecord.LeavePay)),
         };
 
         var deductions = new (string, string)[]
         {
-        ("Late / Undertime",                     Money(payrollRecord.LateDeduction + payrollRecord.UndertimeDeduction)),
-        ("Absent Deductions",                    Money(payrollRecord.AbsentDeduction)),
-        ("Cash Advance",                         Money(payrollRecord.CashAdvanceDeduction)),
-        ("Govt (SSS / PhilHealth / Pag-IBIG)", Money(payrollRecord.GovernmentContributions)),
+            ("Late / Undertime",                     Money(payrollRecord.LateDeduction + payrollRecord.UndertimeDeduction)),
+            ("Absent Deductions",                    Money(payrollRecord.AbsentDeduction)),
+            ("Cash Advance",                         Money(payrollRecord.CashAdvanceDeduction)),
+            ("Govt (SSS / PhilHealth / Pag-IBIG)", Money(payrollRecord.GovernmentContributions)),
         };
 
         var document = Document.Create(container =>

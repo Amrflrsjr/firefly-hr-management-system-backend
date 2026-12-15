@@ -1,4 +1,5 @@
-﻿namespace FireflyHR.API.Models;
+﻿
+namespace FireflyHR.API.Models;
 
 public class PaySlip
 {
@@ -10,9 +11,10 @@ public class PaySlip
 
     // Earnings Breakdown
     public decimal DailySalary { get; set; }
-    public decimal DailyAllowance { get; set; } // Updated from monthly allowance
+    public decimal DailyAllowance { get; set; }
     public decimal BasicPay { get; set; }
     public decimal OvertimePay { get; set; }
+    public decimal SundayPay { get; set; }
     public decimal RegularHolidayPay { get; set; }
     public decimal SpecialHolidayPay { get; set; }
     public decimal LeavePay { get; set; }
@@ -28,7 +30,7 @@ public class PaySlip
     public decimal SssDeduction { get; set; }
     public decimal PhilHealthDeduction { get; set; }
     public decimal PagIbigDeduction { get; set; }
-    public decimal GovernmentContributions { get; set; } // Total sum of SSS, PhilHealth, & Pag-IBIG
+    public decimal GovernmentContributions { get; set; }
 
     public decimal TotalDeductions { get; set; }
 

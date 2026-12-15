@@ -460,6 +460,9 @@ namespace FireflyHR.API.Migrations
                     b.Property<decimal>("SssDeduction")
                         .HasColumnType("numeric");
 
+                    b.Property<decimal>("SundayPay")
+                        .HasColumnType("numeric");
+
                     b.Property<decimal>("TotalDeductions")
                         .HasColumnType("numeric");
 
