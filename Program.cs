@@ -154,6 +154,11 @@ using (var scope = app.Services.CreateScope())
                     ALTER TABLE ""PaySlips"" ADD COLUMN ""GovernmentContributions"" numeric NOT NULL DEFAULT 0.0;
                 END IF;
 
+                IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'PaySlips' AND column_name = 'SundayPay') THEN
+                    ALTER TABLE ""PaySlips""
+                    ADD COLUMN ""SundayPay"" numeric NOT NULL DEFAULT 0.0;
+                END IF;                
+
             END $$;
         ");
     }
